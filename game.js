@@ -21,7 +21,7 @@ const STYLE_META = {
 const SKILL_META = {
   intermediate: { label: "Intermediate", blurb: "Manages its own deadwood but doesn't track your hand." },
   advanced:     { label: "Advanced",     blurb: "Remembers what you've picked up and plays around it." },
-  expert:       { label: "Expert",       blurb: "Adapts its style to the score as the match develops." }
+  expert:       { label: "Expert",       blurb: "Keeps its style but adjusts its knock timing to the score as the match develops." }
 };
 
 function capitalizeWord(s){
@@ -512,6 +512,8 @@ const state = {
   humanPickupLog: [],
   humanDiscardLog: [],
   handStartTime: null,
+  activeHandMs: 0,
+  lastActivity: null,
   roundHistory: [],
   playerJustDrawnFromDiscardId: null,
   computerJustDrawnFromDiscardId: null,
@@ -943,6 +945,8 @@ function startRound(){
   state.humanDiscardLog = [];
   state.humanHandStats = { draws: 0, stockDraws: 0, discards: 0, highCardDiscards: 0 };
   state.handStartTime = Date.now();
+  state.activeHandMs = 0;
+  state.lastActivity = Date.now();
   state.playerJustDrawnFromDiscardId = null;
   state.computerJustDrawnFromDiscardId = null;
   state.revealComputerHand = false;
@@ -1026,6 +1030,7 @@ function finalizeDiscard(i, asKnock){
 }
 
 function performDiscard(i, asKnock){
+  markActivity();
   const card = state.playerHand[i];
   const remaining = state.playerHand.filter((_, idx) => idx !== i);
   const a = analyzeHand(remaining);
@@ -1079,6 +1084,7 @@ el.knockBtn.addEventListener("click", () => {
 el.stockPile.addEventListener("click", () => {
   const isPlayerDraw = state.turn === "player" && state.phase === "draw" && !state.locked;
   if (!isPlayerDraw || state.stock.length <= 2) return;
+  markActivity();
   const card = state.stock.pop();
   state.playerHand.push(card);
   state.phase = "discard";
@@ -1092,6 +1098,7 @@ el.stockPile.addEventListener("click", () => {
 el.discardPile.addEventListener("click", () => {
   const isPlayerDraw = state.turn === "player" && state.phase === "draw" && !state.locked;
   if (!isPlayerDraw || state.discard.length === 0) return;
+  markActivity();
   const card = state.discard.pop();
   state.playerHand.push(card);
   state.humanPickupLog.push(card);
@@ -1143,13 +1150,24 @@ el.restartBtn.addEventListener("click", () => {
 
 // ---------- computer AI ----------
 
+// Experts used to swap their whole style at a 20-point score gap, which
+// turned every trailing Expert into an Aggressive Knocker and erased the
+// Patient and Trapper personas. Now the persona keeps its own style and
+// only its knock threshold shifts with the score, in the same direction
+// the Calculated style uses: behind -> hold out for more, ahead -> bank
+// the safer knock.
 function personaEffectiveStyle(persona){
-  if (persona.skill === "expert"){
-    const diff = state.computerScore - state.playerScore;
-    if (diff <= -20) return "aggressive";
-    if (diff >= 20) return "patient";
-  }
   return persona.style;
+}
+
+function expertScoreShift(persona, style){
+  if (!persona || persona.skill !== "expert" || style === "calculated") return 0;
+  const diff = state.computerScore - state.playerScore;
+  if (diff <= -20) return -2;
+  if (diff <= -12) return -1;
+  if (diff >= 20) return 2;
+  if (diff >= 12) return 1;
+  return 0;
 }
 
 // The "Calculated" style doesn't have one fixed knock rule the way
@@ -1174,6 +1192,7 @@ function knockThreshold(style, persona){
   else if (style === "trapper") base = 9;
   else if (style === "calculated") base = calculatedBaseThreshold();
   else base = 10;
+  base = Math.max(0, Math.min(10, base + expertScoreShift(persona, style)));
 
   if (persona && usesLearnedTendencies(persona) && persona.tendencies.avgKnockDeadwood !== null){
     // Nudge halfway toward matching the human's own knock pace — more
@@ -1253,7 +1272,7 @@ function computerKnockWasUndercut(){
   const layoff = computeLayoffs(state.computerHand, computerAnalysis.meldMasks,
     playerAnalysis.deadwoodIdx.map(i => state.playerHand[i]));
   const defenderDW = layoff.remainingDeadwood.reduce((s, c) => s + cardPoints(c.r), 0);
-  return defenderDW < computerAnalysis.deadwoodPoints;
+  return defenderDW <= computerAnalysis.deadwoodPoints;
 }
 
 // Once the AI has decided to knock, the hand is over: meld-completion
@@ -1548,10 +1567,29 @@ function computerTurn(){
 
 // ---------- scoring ----------
 
+// Hand time counts only active play. Any single gap between your actions
+// longer than IDLE_CAP_MS counts as IDLE_CAP_MS, and time with the tab
+// hidden doesn't count at all, so a hand left open overnight no longer
+// shows up as a 20-hour hand.
+const IDLE_CAP_MS = 120000;
+
+function markActivity(){
+  const now = Date.now();
+  if (state.lastActivity) state.activeHandMs += Math.min(now - state.lastActivity, IDLE_CAP_MS);
+  state.lastActivity = now;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (state.phase === null) return;
+  if (document.hidden){ markActivity(); state.lastActivity = null; }
+  else state.lastActivity = Date.now();
+});
+
 function recordHandTiming(){
   if (!state.opponent || !state.opponent.id) return;
   const stats = state.opponent.stats;
-  const elapsed = state.handStartTime ? (Date.now() - state.handStartTime) : 0;
+  markActivity();
+  const elapsed = state.activeHandMs;
   stats.handsFinished += 1;
   stats.totalHandTimeMs += elapsed;
   stats.shortestHandMs = (stats.shortestHandMs === null) ? elapsed : Math.min(stats.shortestHandMs, elapsed);
@@ -1712,7 +1750,7 @@ function endRound({ type, knocker }){
       const knockerDW = playerAnalysis.deadwoodPoints;
       const defenderDW = layoff.remainingDeadwood.reduce((s,c) => s + cardPoints(c.r), 0);
 
-      if (defenderDW < knockerDW){
+      if (defenderDW <= knockerDW){
         const pts = (knockerDW - defenderDW) + UNDERCUT_BONUS;
         state.computerScore += pts;
         recordHandOutcome({ winnerSide: "opp", loserSide: "you", pts, yourDeadwoodFinal: knockerDW, oppDeadwoodFinal: defenderDW, knockerSide: "you", result: "undercut" });
@@ -1745,13 +1783,13 @@ function endRound({ type, knocker }){
       const knockerDW = computerAnalysis.deadwoodPoints;
       const defenderDW = layoff.remainingDeadwood.reduce((s,c) => s + cardPoints(c.r), 0);
 
-      if (defenderDW < knockerDW){
+      if (defenderDW <= knockerDW){
         const pts = (knockerDW - defenderDW) + UNDERCUT_BONUS;
         state.playerScore += pts;
         recordHandOutcome({ winnerSide: "you", loserSide: "opp", pts, yourDeadwoodFinal: defenderDW, oppDeadwoodFinal: knockerDW, knockerSide: "opp", result: "undercut" });
         state.roundHistory.push({ round: state.round, playerScore: knockerDW - defenderDW, playerBonus: UNDERCUT_BONUS, computerScore: 0, computerBonus: 0, result: "Undercut" });
         title = "Undercut! You score.";
-        bodyHtml = `<p>${oppName()} knocked with ${knockerDW} deadwood, but your deadwood was only ${defenderDW} after laying off — you undercut the knock.</p>
+        bodyHtml = `<p>${oppName()} knocked with ${knockerDW} deadwood, but your deadwood was ${defenderDW} after laying off — equal or lower undercuts the knocker.</p>
           <table>
             <tr><td>${oppName()}'s deadwood</td><td class="num">${knockerDW}</td></tr>
             <tr><td>Your deadwood (after layoffs)</td><td class="num">${defenderDW}</td></tr>
@@ -1913,11 +1951,13 @@ function renderPlayersList(){
         <button class="chip-btn play-btn">Play</button>
         <button class="chip-btn stats-btn">Stats</button>
         <button class="chip-btn edit-btn">Edit</button>
+        <button class="chip-btn reset-btn">Reset stats</button>
         <button class="chip-btn delete-btn">Delete</button>
       </div>`;
     row.querySelector(".play-btn").addEventListener("click", () => startMatchAgainst(profile));
     row.querySelector(".stats-btn").addEventListener("click", () => openStatsModal(profile));
     row.querySelector(".edit-btn").addEventListener("click", () => openEditForm(profile));
+    row.querySelector(".reset-btn").addEventListener("click", () => resetProfileStats(profile.id));
     row.querySelector(".delete-btn").addEventListener("click", () => deleteProfile(profile.id));
     el.playersList.appendChild(row);
   });
@@ -1990,6 +2030,18 @@ el.pfSaveBtn.addEventListener("click", () => {
   renderAll();
 });
 
+// Zeroes the statistics only. Learned tendencies (how you play, the AI's
+// own undercut rate) are kept, so the opponent doesn't have to relearn you
+// just because a new build needs a clean measurement baseline.
+function resetProfileStats(id){
+  const p = state.profiles.find(pr => pr.id === id);
+  if (!p) return;
+  if (!confirm(`Reset all statistics vs ${p.name}? What ${p.name} has learned about your play is kept.`)) return;
+  p.stats = defaultStats();
+  saveProfiles(state.profiles);
+  renderPlayersList();
+}
+
 function deleteProfile(id){
   if (!confirm("Delete this player and their saved stats? This can't be undone.")) return;
   state.profiles = state.profiles.filter(p => p.id !== id);
@@ -2042,7 +2094,7 @@ function renderStatsTable(tableEl, rows){
   ).join("");
 }
 
-function buildHandRows(side, handsTotal){
+function buildHandRows(side, handsTotal, otherSide){
   return [
     ["Won hands", pctPair(side.handsWon, handsTotal)],
     ["Lost hands", pctPair(side.handsLost, handsTotal)],
@@ -2052,7 +2104,8 @@ function buildHandRows(side, handsTotal){
     ["Average deadwood", safeAvg(side.deadwoodSum, side.deadwoodCount, 1)],
     ["Knock count", pctPair(side.knockCount, handsTotal)],
     ["Gin count", pctPair(side.ginCount, handsTotal)],
-    ["Undercut count", pctPair(side.undercutCount, handsTotal)],
+    ["Undercuts made (of opp. knocks)", pctPair(side.undercutCount, otherSide.knockCount)],
+    ["Own knocks undercut", pctPair(otherSide.undercutCount, side.knockCount)],
     ["Current winning streak", side.curWinStreak],
     ["Longest winning streak", side.longestWinStreak],
     ["Longest losing streak", side.longestLoseStreak],
@@ -2093,9 +2146,9 @@ function openStatsModal(profile){
     <tr><td>Longest hand</td><td class="num">${formatDuration(stats.longestHandMs)}</td></tr>
   `;
 
-  renderStatsTable(el.statsYouHand, buildHandRows(stats.you, handsTotal));
+  renderStatsTable(el.statsYouHand, buildHandRows(stats.you, handsTotal, stats.opp));
   renderStatsTable(el.statsYouGame, buildGameRows(stats.you, gamesTotal));
-  renderStatsTable(el.statsOppHand, buildHandRows(stats.opp, handsTotal));
+  renderStatsTable(el.statsOppHand, buildHandRows(stats.opp, handsTotal, stats.you));
   renderStatsTable(el.statsOppGame, buildGameRows(stats.opp, gamesTotal));
 
   el.statsModal.classList.remove("hidden");
